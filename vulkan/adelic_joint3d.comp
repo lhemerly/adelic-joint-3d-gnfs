@@ -1,0 +1,285 @@
+#version 450
+/*
+ * adelic_joint3d.comp
+ * Vulkan 1.1+ Compute Shader for Adelic-Joint-3D (P = 180 = 4*9*5, Degree-6 GNFS)
+ *
+ * Workgroup mapping:
+ *   gl_WorkGroupID.x -> v_idx in [0, N_V - 1]  (v = v_min + v_idx)
+ *   gl_WorkGroupID.y -> w_idx in [0, N_W - 1]  (w = w_min + w_idx)
+ *   local_size_x     -> 128 threads cooperatively solving 1 full (v, w) Adelic fiber slice:
+ *     Phase 1: Parallel exact p^2-lifted CRT ground state on {4, 9, 5} (P = 180)
+ *     Phase 2: Parallel fixed-point Primon-Gas fiber sieve on 7 <= p <= 131 (L1 shared mem)
+ *     Phase 3: Parallel E_joint = log||F(u,v,w)||_s + 1.15*(alpha_locked + alpha_sieve)
+ *              + 7-step shared-memory min-reduction -> 1 best candidate per (v, w) slice.
+ *
+ * Pure Vulkan 1.1 core (no float atomics extension required; uses 16.16 fixed-point atomicAdd).
+ * Compile to SPIR-V:
+ *   glslc -O adelic_joint3d.comp -o adelic_joint3d.spv
+ */
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+#define KU_RAD 60
+#define GRID_U (2 * KU_RAD + 1) /* 121 fiber points => 484 bytes in shared memory */
+#define M_CRT  180
+#define FIXED_SCALE 65536.0
+
+/* Push constants: slice grid bounds */
+layout(push_constant) uniform PushConsts {
+    int v_min;
+    int w_min;
+    int n_primes_sieve; /* e.g., 32 (primes up to 131) */
+    float alpha_weight; /* 1.15 */
+} pc;
+
+/* Binding 0: Read-only polynomial geometry & small-prime modular tables */
+layout(std430, binding = 0) readonly buffer PolyParams {
+    /* Scaled double-range polynomial coefficients in float (pre-normalized by 1/||F||_base
+       on host so float32 never overflows even for RSA-768 / RSA-1024!) */
+    float ad_norm[7];
+    float c0_norm;
+    float log_base_norm;
+    float pad0;
+    float base_l2_w[49];  /* 7x7 skewness L2 weight matrix */
+
+    /* Exact mod-m residues for CRT locking: idx 0 -> m=4 (p=2), idx 1 -> m=9 (p=3), idx 2 -> m=5 (p=5) */
+    uint lock_am[3 * 7];
+    uint lock_c0m[3];
+    uint pad1;
+
+    /* Sieve primes p[0..31], log(p)[0..31], M_crt^-1 mod p[0..31], contrib_fixed[0..31] */
+    uint  primes[32];
+    float log_p[32];
+    uint  m_inv[32];
+    int   contrib_fixed[32];
+    uint  r_offsets[33]; /* prefix sum of prime sizes for flat base_u indexing */
+} poly;
+
+/* Binding 1: Flat precomputed base_u[r_offsets[pi] + r] = -(f0(r)*g(r)^-1) mod p (0xFFFF if g(r)==0) */
+layout(std430, binding = 1) readonly buffer BaseUTable {
+    uint base_u[]; /* packed 1 value per uint for clean coalescing */
+};
+
+/* Binding 2: Output buffer — 1 winning candidate per (v, w) workgroup slice */
+struct SliceBest {
+    float e_joint;
+    int   u;
+    int   v;
+    int   w;
+};
+layout(std430, binding = 2) writeonly buffer OutBest {
+    SliceBest results[];
+};
+
+/* Shared memory (~2 KB total => high occupancy on every GPU architecture) */
+shared float s_lock_ev[3][9];
+shared uint  s_best_um[3];
+shared int   s_U_crt;
+shared float s_alpha_locked;
+shared int   s_sieve_fixed[GRID_U];
+
+shared float s_red_val[128];
+shared int   s_red_u[128];
+
+/* Helper: exact p^2 valuation for degree-6 polynomial mod m = p^2 (p in {2, 3}) */
+float eval_p2_d6(uint am[7], uint p) {
+    uint p2 = p * p;
+    float tot = 0.0;
+    for (uint r = 0u; r < p2; r++) {
+        uint val = am[6];
+        val = (val * r + am[5]) % p2;
+        val = (val * r + am[4]) % p2;
+        val = (val * r + am[3]) % p2;
+        val = (val * r + am[2]) % p2;
+        val = (val * r + am[1]) % p2;
+        val = (val * r + am[0]) % p2;
+        if (val % p == 0u) {
+            tot += (val == 0u) ? (2.0 + 1.0 / float(p - 1u)) : 1.0;
+        }
+    }
+    for (uint k = 0u; k < p; k++) {
+        uint val = (am[6] + am[5] * (k * p)) % p2;
+        if (val % p == 0u) {
+            tot += (val == 0u) ? (2.0 + 1.0 / float(p - 1u)) : 1.0;
+        }
+    }
+    return tot / float((p + 1u) * p);
+}
+
+/* Helper: projective root valuation mod p (p = 5) */
+float eval_p_d6(uint am[7], uint p) {
+    uint qp = (am[6] == 0u) ? 1u : 0u;
+    for (uint r = 0u; r < p; r++) {
+        uint val = am[6];
+        val = (val * r + am[5]) % p;
+        val = (val * r + am[4]) % p;
+        val = (val * r + am[3]) % p;
+        val = (val * r + am[2]) % p;
+        val = (val * r + am[1]) % p;
+        val = (val * r + am[0]) % p;
+        if (val == 0u) qp++;
+    }
+    return float(qp * p) / float((p + 1u) * (p - 1u));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    int v = pc.v_min + int(gl_WorkGroupID.x);
+    int w = pc.w_min + int(gl_WorkGroupID.y);
+
+    /* Clear shared sieve line in parallel */
+    if (tid < uint(GRID_U)) {
+        s_sieve_fixed[tid] = 0;
+    }
+
+    /* ========================================================================
+     * PHASE 1: Parallel CRT Local Ground-State Lock on {4, 9, 5} (18 tasks)
+     *   tid 0..3   -> li=0 (m=4, p=2), um=0..3
+     *   tid 4..12  -> li=1 (m=9, p=3), um=0..8
+     *   tid 13..17 -> li=2 (m=5, p=5), um=0..4
+     * ======================================================================== */
+    if (tid < 18u) {
+        uint li, um, m, p;
+        if (tid < 4u)       { li = 0u; um = tid;       m = 4u; p = 2u; }
+        else if (tid < 13u) { li = 1u; um = tid - 4u;  m = 9u; p = 3u; }
+        else                { li = 2u; um = tid - 13u; m = 5u; p = 5u; }
+
+        uint c0m = poly.lock_c0m[li];
+        int vm_i = v % int(m); if (vm_i < 0) vm_i += int(m);
+        int wm_i = w % int(m); if (wm_i < 0) wm_i += int(m);
+        uint vm = uint(vm_i), wm = uint(wm_i);
+
+        uint off = li * 7u;
+        uint am[7];
+        am[6] = poly.lock_am[off + 6u];
+        am[5] = poly.lock_am[off + 5u];
+        am[4] = poly.lock_am[off + 4u];
+        am[3] = (poly.lock_am[off + 3u] + wm) % m;
+        am[2] = (poly.lock_am[off + 2u] + vm + m * m - wm * c0m) % m;
+        am[1] = (poly.lock_am[off + 1u] + um + m * m - vm * c0m) % m;
+        am[0] = (poly.lock_am[off + 0u] + m * m - um * c0m) % m;
+
+        s_lock_ev[li][um] = (li < 2u) ? eval_p2_d6(am, p) : eval_p_d6(am, p);
+    }
+    barrier();
+
+    /* Thread 0 picks argmax for {4, 9, 5} and assembles U_crt mod 180 + alpha_locked */
+    if (tid == 0u) {
+        const uint ms[3] = uint[3](4u, 9u, 5u);
+        const uint ps[3] = uint[3](2u, 3u, 5u);
+        /* Precomputed CRT modular inverses: (1)^-1 mod 4 = 1, (4)^-1 mod 9 = 7, (36)^-1 mod 5 = 1 */
+        const uint crt_inv[3] = uint[3](1u, 7u, 1u);
+
+        int U = 0, M = 1;
+        float al = 0.0;
+        for (uint li = 0u; li < 3u; li++) {
+            uint m = ms[li], p = ps[li];
+            uint best_u = 0u; float best_ev = s_lock_ev[li][0];
+            for (uint u = 1u; u < m; u++) {
+                if (s_lock_ev[li][u] > best_ev) { best_ev = s_lock_ev[li][u]; best_u = u; }
+            }
+            al += (1.0 / float(p - 1u) - best_ev) * poly.log_p[li];
+            int du = (int(best_u) - (U % int(m)) + int(m)) % int(m);
+            U += M * ((du * int(crt_inv[li])) % int(m));
+            M *= int(m);
+        }
+        if (U > M_CRT / 2) U -= M_CRT;
+        s_U_crt = U;
+        s_alpha_locked = al;
+    }
+    barrier();
+
+    /* ========================================================================
+     * PHASE 2: Parallel Primon-Gas Fiber Sieve on primes pi in [3, n_primes_sieve)
+     *          Each thread handles a strided subset of (pi, r) pairs.
+     * ======================================================================== */
+    int U_crt = s_U_crt;
+    uint total_tasks = poly.r_offsets[pc.n_primes_sieve] - poly.r_offsets[3];
+    uint base_off = poly.r_offsets[3];
+
+    for (uint task = tid; task < total_tasks; task += 128u) {
+        uint flat_idx = base_off + task;
+        /* Binary search pi in [3, n_primes_sieve - 1] */
+        uint lo = 3u, hi = uint(pc.n_primes_sieve - 1);
+        while (lo < hi) {
+            uint mid = (lo + hi + 1u) >> 1u;
+            if (poly.r_offsets[mid] <= flat_idx) lo = mid;
+            else hi = mid - 1u;
+        }
+        uint pi = lo;
+        uint r = flat_idx - poly.r_offsets[pi];
+        uint bu = base_u[flat_idx];
+        if (bu == 0xFFFFu) continue;
+
+        uint p = poly.primes[pi];
+        int vm_i = v % int(p); if (vm_i < 0) vm_i += int(p);
+        int wm_i = w % int(p); if (wm_i < 0) wm_i += int(p);
+        int uc_i = U_crt % int(p); if (uc_i < 0) uc_i += int(p);
+
+        uint r2 = (r * r) % p;
+        uint sub = (uint(vm_i) * r + uint(wm_i) * r2) % p;
+        uint u_req = (bu + p - sub) % p;
+        uint ku_req = ((u_req + p - uint(uc_i)) * poly.m_inv[pi]) % p;
+        uint start = (ku_req + (uint(KU_RAD) % p)) % p;
+        int contrib = poly.contrib_fixed[pi];
+
+        for (uint idx = start; idx < uint(GRID_U); idx += p) {
+            atomicAdd(s_sieve_fixed[idx], contrib);
+        }
+    }
+    barrier();
+
+    /* ========================================================================
+     * PHASE 3: Parallel Joint Free-Energy E_joint Evaluation & Min-Reduction
+     * ======================================================================== */
+    float my_val = 1e30;
+    int   my_u   = 0;
+
+    if (tid < uint(GRID_U)) {
+        float al_sieve = float(s_sieve_fixed[tid]) * (1.0 / FIXED_SCALE);
+        int u = U_crt + (int(tid) - KU_RAD) * M_CRT;
+        my_u = u;
+
+        /* Pre-normalized polynomial coefficients (overflow-free in float32!) */
+        float a_rot[7];
+        a_rot[6] = poly.ad_norm[6];
+        a_rot[5] = poly.ad_norm[5];
+        a_rot[4] = poly.ad_norm[4];
+        a_rot[3] = poly.ad_norm[3] + float(w) * exp(-poly.log_base_norm);
+        a_rot[2] = poly.ad_norm[2] + float(v) * exp(-poly.log_base_norm) - float(w) * poly.c0_norm;
+        a_rot[1] = poly.ad_norm[1] + float(u) * exp(-poly.log_base_norm) - float(v) * poly.c0_norm;
+        a_rot[0] = poly.ad_norm[0] - float(u) * poly.c0_norm;
+
+        float l2_sum = 0.0;
+        for (int r = 0; r < 7; r++) {
+            for (int c = 0; c < 7; c++) {
+                float w_rc = poly.base_l2_w[r * 7 + c];
+                if (w_rc != 0.0) l2_sum += a_rot[r] * a_rot[c] * w_rc;
+            }
+        }
+        float ln_fast = poly.log_base_norm + 0.5 * log(max(l2_sum, 1e-30));
+        my_val = ln_fast + pc.alpha_weight * (s_alpha_locked + al_sieve);
+    }
+
+    s_red_val[tid] = my_val;
+    s_red_u[tid]   = my_u;
+    barrier();
+
+    /* 7-step parallel min-reduction across 128 threads */
+    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+        if (tid < stride && s_red_val[tid + stride] < s_red_val[tid]) {
+            s_red_val[tid] = s_red_val[tid + stride];
+            s_red_u[tid]   = s_red_u[tid + stride];
+        }
+        barrier();
+    }
+
+    /* Thread 0 writes the winning basin for this (v, w) slice */
+    if (tid == 0u) {
+        uint out_idx = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+        results[out_idx].e_joint = s_red_val[0];
+        results[out_idx].u       = s_red_u[0];
+        results[out_idx].v       = v;
+        results[out_idx].w       = w;
+    }
+}
